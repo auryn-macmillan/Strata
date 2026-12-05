@@ -46,10 +46,34 @@ BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
 HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
+AFFINITY_ENV = "STRATA_REPLICA_AFFINITY"
 
 
 class ReplicaConfigError(ValueError):
     pass
+
+
+def affinity_settings(cfg: dict, environ=None) -> tuple[bool, int | None]:
+    """("replica_affinity", "replica_affinity_slots") from the run config (or STRATA_REPLICA_AFFINITY).
+
+    Off by default: without it a request still goes to the replica that holds the start of its prompt (the cost router
+    below), but a conversation can move when another replica is much less busy.  On, a conversation named by the client
+    (or recognised by Service from its first turns) stays on the replica it first used, so that engine keeps its
+    conversation cache, even while another replica is idle.
+    """
+    value = cfg.get("replica_affinity")
+    if value is None:
+        value = (os.environ if environ is None else environ).get(AFFINITY_ENV, "")
+    if isinstance(value, str):
+        on = value.strip().lower() in ("1", "true", "on", "yes")
+    else:
+        on = bool(value)
+    slots = cfg.get("replica_affinity_slots")
+    if slots is not None:
+        if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+            raise ReplicaConfigError(f'"replica_affinity_slots" must be a whole number of conversations per replica, '
+                                     f'1 or more, not {slots!r}')
+    return on, slots
 
 
 def gpu_groups(cfg: dict) -> list[list[int]]:
@@ -339,13 +363,19 @@ class ReplicaEngine:
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
     PROPAGATE = {"silence_s", "gpu_busy"}
 
-    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
+    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS, affinity: bool = False,
+                 affinity_slots: int | None = None):
         if len(engines) < 2:
             raise ValueError("ReplicaEngine needs two or more engines")
         d = self.__dict__
         d["engines"] = list(engines)
         d["router"] = Router(len(engines))
         d["load_tokens"] = load_tokens
+        d["affinity"] = bool(affinity)
+        d["affinity_slots"] = affinity_slots      # conversations pinned per replica; None: the replica's batch slots
+        d["pins"] = {}                             # conversation key -> replica
+        d["pin_lru"] = [collections.OrderedDict() for _ in engines]   # replica -> its keys, coldest first
+        d["pin_active"] = collections.Counter()    # key -> requests of it running (an active pin is not evicted first)
         d["inflight"] = [0] * len(engines)
         d["run_locks"] = [threading.Lock() for _ in engines]    # an engine without batch slots: one request at a time
         d["lock"] = threading.Lock()
@@ -485,9 +515,12 @@ class ReplicaEngine:
         return out
 
     def replica_view(self) -> list[dict]:
-        """For /metrics: each replica's state, requests running, and requests routed to it so far."""
+        """For /metrics: each replica's state, requests running, requests routed to it so far, and the conversations
+        pinned to it (with conversation affinity on)."""
         return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
-                 "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
+                 "batch": int(getattr(e, "batch", 0) or 0),
+                 "conversations": len(self.pin_lru[k]) if self.affinity else None}
+                for k, e in enumerate(self.engines)]
 
     # ---- life cycle
     def restart(self, tries: int = 3):
@@ -498,6 +531,7 @@ class ReplicaEngine:
             try:
                 self.engines[k].restart(tries)
                 self.router.forget(k)
+                self._drop_pins(k)
             except BaseException as e:           # noqa: BLE001
                 errors[k] = e
         ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in dead]
@@ -515,6 +549,7 @@ class ReplicaEngine:
             e.unload()
         for k in range(len(self.engines)):
             self.router.forget(k)
+            self._drop_pins(k)
 
     def close(self):
         err = None
@@ -527,17 +562,76 @@ class ReplicaEngine:
         if err:
             raise err
 
+    # ---- conversation affinity
+    def note_conversation(self, key) -> None:
+        """The conversation this thread's next request belongs to (Service sets it from the request's first turns or
+        its X-Conversation-Id / user field).  None: no affinity for that request; the cost router below decides."""
+        self.tl.key = key or None
+
+    def _slots_for(self, k: int) -> int:
+        """The conversations a replica keeps pinned: its batch slots (an unbatched engine holds one at a time), unless
+        the config overrides it."""
+        return int(self.affinity_slots or max(1, int(getattr(self.engines[k], "batch", 0) or 0)))
+
+    def _pin(self, key: str, k: int) -> None:
+        """Pin key to replica k, evicting the coldest conversation that is not running when the replica is full.
+        Caller holds self.lock."""
+        lru = self.pin_lru[k]
+        self.pins[key] = k
+        lru[key] = True
+        lru.move_to_end(key)
+        cap = self._slots_for(k)
+        while len(lru) > cap:
+            old = next((x for x in lru if not self.pin_active.get(x)), None)
+            if old is None:                       # every conversation here is running: drop the coldest anyway
+                old = next(iter(lru))
+            lru.pop(old, None)
+            if self.pins.get(old) == k:
+                self.pins.pop(old, None)
+            print(f"[strata] replica {k}: a conversation left the affinity set (room for {cap})", flush=True)
+
+    def _unpin(self, key: str, k: int) -> None:
+        """Forget key (it was pinned to k).  Caller holds self.lock."""
+        if self.pins.get(key) == k:
+            self.pins.pop(key, None)
+        self.pin_lru[k].pop(key, None)
+
+    def _drop_pins(self, k: int) -> None:
+        """Replica k lost its conversation cache (restarted, unloaded, quarantined): nothing is pinned to it."""
+        with self.lock:
+            for key in list(self.pin_lru[k]):
+                if self.pins.get(key) == k:
+                    self.pins.pop(key, None)
+            self.pin_lru[k].clear()
+
     # ---- routing
     def route(self, ids) -> int:
-        """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
+        """The replica for this prompt (and its running count raised): the one this conversation is pinned to, else the
+        lowest cost among the living ones."""
         got = self.router.matched(ids)
+        key = getattr(self.tl, "key", None) if self.affinity else None
         with self.lock:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
             if not alive:
                 return -1
-            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
-            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            k = self.pins.get(key) if key is not None else None
+            if k is not None:
+                if k not in alive:                # its replica died: pin it again where this request goes
+                    self._unpin(key, k)
+                    k = None
+                else:
+                    self.pin_lru[k].move_to_end(key)
+            if k is None:
+                if key is not None:
+                    # a new conversation goes to the replica with the fewest conversations pinned: two agents that
+                    # share a long system prompt are still two conversations, so they do not both follow the one card
+                    # that read it first (they pay that read again, and then each keeps its own cache)
+                    k = min(alive, key=lambda r: (len(self.pin_lru[r]), self.inflight[r], self.routed[r]))
+                    self._pin(key, k)
+                else:
+                    cost = {r: (len(ids) - got[r]) + self.load_tokens * self.inflight[r] for r in alive}
+                    # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
+                    k = min(alive, key=lambda r: (cost[r], self.inflight[r], self.routed[r]))
             self.inflight[k] += 1
             self.routed[k] += 1
         if len(alive) < len(self.engines):
@@ -560,6 +654,7 @@ class ReplicaEngine:
                     print(f"[strata] replica {k} had stopped; starting it again", flush=True)
                     self.engines[k].restart()
                     self.router.forget(k)
+                    self._drop_pins(k)
                     print(f"[strata] replica {k} is running again", flush=True)
                 except BaseException as x:       # noqa: BLE001
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
@@ -573,6 +668,10 @@ class ReplicaEngine:
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
+        key = getattr(self.tl, "key", None) if self.affinity else None
+        if key is not None:                       # an active conversation is the last one evicted from its replica
+            with self.lock:
+                self.pin_active[key] += 1
         e = self.engines[k]
         self.tl.cur = e
         _ = self.last                                         # the caller's figures exist before this request (#2892)
@@ -626,10 +725,16 @@ class ReplicaEngine:
                 finally:
                     if held:
                         self.run_locks[k].release()
+                    if key is not None:
+                        with self.lock:
+                            self.pin_active[key] -= 1
+                            if self.pin_active[key] <= 0:
+                                self.pin_active.pop(key, None)
                     with self.lock:
                         self.inflight[k] -= 1
                     if nonfinite:                       # #879: the engine dropped every cached conversation
                         self.router.forget(k)
+                        self._drop_pins(k)
                     elif produced:
                         self.router.note(k, list(ids) + produced)
 
@@ -648,3 +753,4 @@ class ReplicaEngine:
         except (OSError, AttributeError, ValueError):
             pass
         self.router.forget(k)
+        self._drop_pins(k)

@@ -212,6 +212,51 @@ for the next model, and explains a failed start on a card that is taken. Two mod
 Both loaded (33 s and 59 s with the files cached, 114 s the first time) and answered chats at about 60 tokens/s each. Unloading
 one left the other answering. The same app code drives NVIDIA cards, but two models on two NVIDIA cards were not run.
 
+## Data-parallel replicas
+
+A layer split cuts one model over several cards, and the cards work on one stream together. Replicas instead run the whole
+model on each card group, as independent engines behind the same endpoint; each answers its own requests. That is faster
+when the model fits one or two cards and the cards would otherwise wait on each other. It costs one copy of the weights in
+VRAM per replica and, unless the arena is shared, one copy of the experts in RAM per replica.
+
+```json
+{
+  "gpu": [0, 1, 2, 3],
+  "replicas": 2,
+  "replica_shared_arena": true,
+  "replica_affinity": true
+}
+```
+
+`"replicas"` is a number (the `gpu` list cut into equal groups) or named groups,
+`[{"gpus": [0, 1]}, {"gpus": [2, 3]}]`. The server, its endpoints and its API stay one; `ReplicaEngine` in
+`serve/replicas.py` stands in front of the engines. `/metrics` shows each replica under `live.replicas`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `replicas` | off | Number of replicas, or their card groups. One engine per group. |
+| `replica_shared_arena` | `false` | One copy of the experts in RAM for all replicas (Linux memfd, Windows section). The pack hash keeps another model out. |
+| `replica_cpus` | `true` | Give each replica disjoint physical CPU cores when the topology can be read (Linux). |
+| `replica_load_tokens` | `3000` | What one request already running on a replica costs in the router, in prompt tokens. |
+| `replica_affinity` | `false` | Keep a conversation on the replica it first used, so that engine's conversation cache stays warm (see below). `STRATA_REPLICA_AFFINITY=1` and `--replica-affinity` also turn it on. |
+| `replica_affinity_slots` | the replica's batch slots | How many conversations a replica keeps pinned when affinity is on. |
+
+**Without affinity**, each request goes to the replica with the lowest cost: prompt tokens it would read again plus
+`replica_load_tokens` for every request already running there. A follow-up usually finds its prefix and returns to the
+same replica, but a conversation can move when another replica is much less busy. A new conversation that shares a long
+system prompt with one already served also tends to follow that prefix onto the same replica.
+
+**With affinity**, the server names the conversation from the request's `X-Conversation-Id` header, else its
+instructions (system/developer) and its first turn, and pins the name to the replica that first served it. (A request
+with no turns at all falls back to its `user` field; OpenAI's `user` is an end-user id, not a conversation id, so it is
+not used when there is a conversation to name.) The name does not include later turns, so it stays the same as the
+conversation grows. The next turn goes back to
+that replica even when another one is idle, which is what keeps a long conversation's cache and its slot state warm.
+Two agent sessions that share a system prompt but ask different things are two names, so they are spread over the
+replicas rather than piled onto the card that read the shared prefix; each pays that shared read once, then keeps its
+own cache. A new name goes to the replica with the fewest pinned conversations. When a replica is full, its coldest
+conversation that is not running is unpinned; a replica that dies, unloads or restarts loses its pins.
+
 ## Small cards: what a split gives up when it is short of memory
 
 Two 8 GB cards used to stop at the start ("expert cache: no room", "the GPU has too little free VRAM for the prompt path"): every card loads a copy of the

@@ -4564,6 +4564,41 @@ def refuse_for_split(engine, req: dict) -> None:
 INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
+#: Conversation affinity (with `"replicas"`): how much of each message names a conversation.  The instructions and
+#: the first turn are what two sessions of one agent framework share; the turns after it grow, so they cannot be part
+#: of a name that has to stay the same.
+CONVERSATION_KEY_CHARS = 8192
+
+
+def _message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):          # OpenAI / Anthropic content parts
+        return "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return "" if content is None else str(content)
+
+
+def conversation_key(messages) -> str | None:
+    """A stable name for the conversation in `messages`: a hash of its instructions (system/developer) and its first
+    turn, never of the turns that follow (they grow, so the name would change every turn).  None when there is nothing
+    to name.  The request's own `user` field or X-Conversation-Id wins over this (see Service.note_conversation)."""
+    if not isinstance(messages, (list, tuple)):
+        return None
+    instructions, first = None, None
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role in ("system", "developer"):
+            if instructions is None:
+                instructions = _message_text(message.get("content"))[:CONVERSATION_KEY_CHARS]
+        elif first is None and role in ("user", "assistant"):
+            first = _message_text(message.get("content"))[:CONVERSATION_KEY_CHARS]
+    if instructions is None and first is None:
+        return None
+    parts = [instructions or "", first or ""]
+    return "messages:" + hashlib.sha1("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
+
 
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
@@ -6020,6 +6055,20 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
+    def note_conversation(self, messages, req=None) -> None:
+        """Name this thread's request as a conversation, for replica affinity (serve/replicas.py): the request's
+        X-Conversation-Id (the handler puts it on request_trace), else its instructions and first turn; a request with
+        no turns at all falls back to its `user` field.  A name stays the same from turn to turn, so the conversation
+        can stay on one replica.  (`user` is not the name: OpenAI's field is an end-user id, and using it would pin
+        every conversation of one person to one replica.)"""
+        key = getattr(self.request_trace, "conversation_id", None)
+        if not key:
+            key = conversation_key(messages)
+        if not key and isinstance(req, dict):
+            user = req.get("user")
+            if user not in (None, "", "dummy"):
+                key = "user:" + str(user)[:256]
+        self.request_trace.conversation = key
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -6027,6 +6076,7 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        self.note_conversation(messages, req)
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -6430,6 +6480,9 @@ class Service:
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        note = getattr(self.engine, "note_conversation", None)   # replicas: the conversation this request belongs to
+        if note is not None:
+            note(getattr(self.request_trace, "conversation", None))
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -8337,6 +8390,11 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+            # replicas: a client may name the conversation itself; it wins over the name Service derives from the
+            # instructions and first turn (both are reset per request: a kept-alive connection runs several)
+            cid = self.headers.get("X-Conversation-Id")
+            svc.request_trace.conversation_id = cid[:256] if cid else None
+            svc.request_trace.conversation = None
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
             if path == "/settings":
@@ -9508,9 +9566,13 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     from serve import replicas as rp
     n = len(groups)
     cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
+    try:
+        affinity, affinity_slots = rp.affinity_settings(cfg)
+    except rp.ReplicaConfigError as e:
+        raise SystemExit(f"[strata] config {e}") from None
     print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
-          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
-          flush=True)
+          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own"
+          f"{'; conversation affinity: a conversation stays on its replica' if affinity else ''}", flush=True)
     engines: list = [None] * n
     errors: list = []
     arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
@@ -9564,7 +9626,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
-    eng = rp.ReplicaEngine(engines, load_tokens=load)
+    eng = rp.ReplicaEngine(engines, load_tokens=load, affinity=affinity, affinity_slots=affinity_slots)
     if arena:
         eng.__dict__["arena_file"] = arena
         import atexit
@@ -9933,6 +9995,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
                          "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
+    ap.add_argument("--replica-affinity", action=argparse.BooleanOptionalAction, default=None,
+                    help="with --replicas (opt-in): keep a conversation on the replica it first used, so that engine keeps "
+                         "its conversation cache; a new conversation goes to the replica with the fewest (also "
+                         "\"replica_affinity\": true in the config, or STRATA_REPLICA_AFFINITY=1)")
     ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
@@ -10019,6 +10085,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
+    if a.replica_affinity is not None:
+        cfg["replica_affinity"] = a.replica_affinity
     if a.split_serve is not None:
         pair = [x.strip() for x in a.split_serve.split(",")]
         if len(pair) != 2 or not all(x.isdecimal() for x in pair):

@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
-                            replica_cfg, shared_arena_plan, sweep_stale_arenas)
+from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, affinity_settings, cpu_sets, gpu_groups,
+                            remove_arena, replica_cfg, shared_arena_plan, sweep_stale_arenas)
 from serve.server import ByteTokenizer, Service, StrataEngine, serve
 from serve.test_parallel import FAKE_BATCH
 
@@ -52,6 +52,17 @@ class Config(unittest.TestCase):
     def test_cpu_sets_off(self):
         self.assertIsNone(cpu_sets(2, enabled=False))
         self.assertIsNone(cpu_sets(1))
+
+    def test_affinity_settings(self):
+        self.assertEqual(affinity_settings({}), (False, None))
+        self.assertEqual(affinity_settings({"replica_affinity": True}), (True, None))
+        self.assertEqual(affinity_settings({"replica_affinity": "off"}), (False, None))
+        self.assertEqual(affinity_settings({"replica_affinity_slots": 6}), (False, 6))
+        self.assertEqual(affinity_settings({}, {"STRATA_REPLICA_AFFINITY": "1"}), (True, None))
+        self.assertEqual(affinity_settings({}, {"STRATA_REPLICA_AFFINITY": "no"}), (False, None))
+        for bad in (0, -1, True, 1.5, "2"):
+            with self.assertRaises(ReplicaConfigError, msg=bad):
+                affinity_settings({"replica_affinity_slots": bad})
 
 
 class Routing(unittest.TestCase):
@@ -144,6 +155,64 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(e.router.matched(other)[1 - k], len(other))
         self.assertEqual(e.inflight[k], 0)
 
+    def test_conversation_affinity_keeps_its_turns_together(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], affinity=True)
+        e.note_conversation("conv-a")
+        a = e.route([1] * 100)
+        e.inflight = [0, 0]
+        e.note_conversation("conv-a")
+        self.assertEqual(e.route([2] * 100), a)          # a different prompt, still conv-a: same replica
+        e.note_conversation("conv-b")
+        b = e.route([3] * 100)
+        self.assertNotEqual(b, a)                        # a new conversation: the other replica
+        self.assertEqual(len(e.pins), 2)
+
+    def test_affinity_spreads_two_conversations_that_share_a_system_prompt(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], affinity=True)
+        shared = [7] * (BLOCK * 40)                       # the long instructions both sessions share
+        e.note_conversation("conv-a")
+        a = e.route(shared + [1, 2, 3])
+        e.inflight = [0, 0]
+        e.note_conversation("conv-b")
+        b = e.route(shared + [4, 5, 6])
+        self.assertNotEqual(a, b)                         # (the old cost router would follow the shared prefix)
+
+    def test_affinity_without_a_name_is_the_cost_router(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], affinity=True)
+        self.assertEqual(e.route([1] * 100), 0)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route([2] * 100), 1)          # no conversation name: spread as before
+        self.assertEqual(e.pins, {})
+
+    def test_a_pinned_replica_that_died_is_replaced(self):
+        a, b = FakeEngine(4), FakeEngine(4)
+        e = ReplicaEngine([a, b], affinity=True)
+        e.heal = lambda: None
+        e.note_conversation("conv-a")
+        self.assertEqual(e.route([1] * 100), 0)
+        e.inflight = [0, 0]
+        a.up = False
+        e.note_conversation("conv-a")
+        self.assertEqual(e.route([1] * 100), 1)
+        self.assertEqual(e.pins["conv-a"], 1)
+
+    def test_affinity_slots_evict_the_coldest_conversation(self):
+        e = ReplicaEngine([FakeEngine(1), FakeEngine(1)], affinity=True)
+        for i in range(6):
+            e.note_conversation(f"conv-{i}")
+            e.route([i] * 100)
+            e.inflight = [0, 0]
+        self.assertEqual(len(e.pins), 2)                  # one conversation per replica, the last one on each
+        self.assertEqual(sorted(e.pins), ["conv-4", "conv-5"])
+
+    def test_forgetting_a_replica_forgets_its_conversations(self):
+        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], affinity=True)
+        e.note_conversation("conv-a")
+        e.route([1] * 100)
+        e._drop_pins(0)
+        self.assertEqual(e.pins, {})
+        self.assertEqual(e.pin_lru[0], {})
+
     def test_batch_is_the_sum(self):
         self.assertEqual(ReplicaEngine([FakeEngine(4), FakeEngine(4)]).batch, 8)
         self.assertEqual(ReplicaEngine([FakeEngine(0), FakeEngine(0)]).batch, 2)
@@ -207,7 +276,7 @@ class ReusedRouting(unittest.TestCase):
 
 
 class ReplicaService(unittest.TestCase):
-    def start(self, slots=4, n=2):
+    def start(self, slots=4, n=2, affinity=False):
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
@@ -220,7 +289,7 @@ class ReplicaService(unittest.TestCase):
             with mock.patch.object(server.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
                 engines.append(StrataEngine("strata", extra))
-        self.engine = ReplicaEngine(engines)
+        self.engine = ReplicaEngine(engines, affinity=affinity)
         self.svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -234,10 +303,10 @@ class ReplicaService(unittest.TestCase):
         if getattr(self, "tmp", None):
             self.tmp.cleanup()
 
-    def post(self, messages, max_tokens=64):
+    def post(self, messages, max_tokens=64, headers=None):
         body = {"messages": messages, "max_tokens": max_tokens, "reasoning_effort": "none"}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json", **(headers or {})})
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read().decode())["choices"][0]["message"]["content"]
 
@@ -346,6 +415,25 @@ class ReplicaService(unittest.TestCase):
         self.post([{"role": "user", "content": first}, {"role": "assistant", "content": reply},
                    {"role": "user", "content": "and then?"}], 16)
         self.assertEqual(self.served()[k], 2)
+
+    def test_an_explicit_conversation_id_keeps_its_replica(self):
+        self.start(affinity=True)
+        messages = [{"role": "user", "content": "the same prompt for both conversations"}]
+        self.post(messages, headers={"X-Conversation-Id": "alpha"})
+        k = self.served().index(1)
+        self.post(messages, headers={"X-Conversation-Id": "alpha"})
+        self.assertEqual(self.served()[k], 2)
+        self.post(messages, headers={"X-Conversation-Id": "beta"})
+        self.assertEqual(self.served()[1 - k], 1)
+
+    def test_two_sessions_sharing_their_instructions_are_spread(self):
+        """The two-agent case: the instructions are one cached prefix, but the conversations are two, so one does not
+        follow the other onto the card that read the shared part."""
+        self.start(affinity=True)
+        instructions = "You are an agent. " + "Follow the rules. " * 80
+        for question in ("a pelican riding a bicycle", "a pelican riding a motorcycle"):
+            self.post([{"role": "system", "content": instructions}, {"role": "user", "content": question}], 4)
+        self.assertEqual(self.served(), [1, 1])
 
     def test_a_replica_that_died_is_skipped(self):
         self.start()
